@@ -171,14 +171,14 @@ class MLMusicToSafeStimulation:
     """Audio-feature-driven FM and stimulation-like research signals with conservative software guards."""
     SAFETY_MAX_AMP = 0.10
     SAFETY_MIN_AMP = 0.01
-    SAFETY_MAX_FREQ = 50.0
+    SAFETY_MAX_FREQ = 150.0   # strict medical ceiling (Hz) - matches NodeMCUPulseGenerator.MAX_FREQ_HZ
     SAFETY_MIN_FREQ = 10.0
     SAFETY_MAX_CONSEC = 5
     SAFETY_CHARGE_LIM = 0.045
     BIN_THRESHOLD = 0.55
     DESAT_CHUNKS = 4
 
-    def __init__(self, models, sample_rate=ES_SR, fm_f0=80, fm_f1=160, fm_max_amp=0.5, chunk_size=ES_CHUNK):
+    def __init__(self, models, sample_rate=ES_SR, fm_f0=80, fm_f1=150, fm_max_amp=0.5, chunk_size=ES_CHUNK):
         self.m = models
         self.sr = sample_rate
         self.chunk = chunk_size
@@ -273,8 +273,10 @@ class MLMusicToSafeStimulation:
 
         bins = np.asarray(bins, dtype=int)
         freq_arr = np.asarray(freqs, dtype=float)
+        if freq_arr.size and float(np.max(freq_arr)) > self.SAFETY_MAX_FREQ + 1e-9:
+            raise ValueError(f"Safety stop: planned pulse frequency exceeds {self.SAFETY_MAX_FREQ:.0f} Hz.")
         amp_arr = np.asarray(amps, dtype=float)
-        fm_freq = np.where(bins == 1, self.fm_f1, self.fm_f0).astype(float)
+        fm_freq = np.minimum(np.where(bins == 1, self.fm_f1, self.fm_f0), self.SAFETY_MAX_FREQ).astype(float)
         fm_amp = np.clip(rms * self.fm_max_amp * 3, 0.0, self.fm_max_amp)
 
         def synth(freq_c, amp_c):
@@ -381,7 +383,8 @@ def _synth_proxy_audio(bpm, genre_text, seed_text, seconds, sr=ES_SR):
     return np.clip(sig, -1, 1).astype(np.float32)
 
 
-def _decode_uploaded_audio(raw, filename, seconds, sr=ES_SR):
+def _decode_uploaded_audio(raw, filename, seconds=None, sr=ES_SR):
+    """Decode to mono float32 @ ES_SR. seconds=None -> decode the FULL file (pulse length == song length)."""
     ext = os.path.splitext(filename or "")[1].lower() or ".wav"
     try:
         import librosa
@@ -409,7 +412,8 @@ def _decode_uploaded_audio(raw, filename, seconds, sr=ES_SR):
             from math import gcd
             g = gcd(int(rate), sr)
             data = sp_signal.resample_poly(data, sr // g, int(rate) // g)
-        data = data[: int(seconds * sr)]
+        if seconds:
+            data = data[: int(seconds * sr)]
         return data.astype(np.float32) if len(data) > sr else None
     except Exception:
         return None
@@ -431,15 +435,18 @@ def _get_song_duration_sec(song_record):
     return None
 
 
-def _run_es_pipeline(track_key, track_bpm, genre_text, uploaded, dur_sec):
+def _run_es_pipeline(track_key, track_bpm, genre_text, uploaded, dur_sec, strict_upload=False):
     conv = MLMusicToSafeStimulation({})
-    dur_sec = max(1.0, float(dur_sec))
+    dur_sec = max(1.0, float(dur_sec or 30.0))
     base_audio, source = None, "synthetic proxy (metadata-driven simulation)"
 
     if uploaded is not None:
-        base_audio = _decode_uploaded_audio(uploaded[0], uploaded[1], dur_sec)
+        base_audio = _decode_uploaded_audio(uploaded[0], uploaded[1], None)   # full length of the upload
         if base_audio is not None:
-            source = f"uploaded audio analyzed for up to {dur_sec:.1f} seconds: {uploaded[1]}"
+            source = f"uploaded audio, full length ({len(base_audio) / ES_SR:.1f} s): {uploaded[1]}"
+        elif strict_upload:
+            raise ValueError("Could not read the uploaded file as audio (or it is shorter than 1 second). "
+                             "Please upload a valid WAV file.")
 
     if base_audio is None:
         base_audio = _synth_proxy_audio(track_bpm, genre_text, track_key, dur_sec)
@@ -528,7 +535,7 @@ def _render_analysis_png(res, music_name):
 
     ax = fig.add_subplot(3, 4, 8)
     ax.plot(bin_time, sp["frequencies"], "darkorange", lw=1.2)
-    ax.axhline(10, color="r", ls="--", alpha=0.5, label="Min 10 Hz"); ax.axhline(50, color="r", ls="--", alpha=0.5, label="Max 50 Hz")
+    ax.axhline(10, color="r", ls="--", alpha=0.5, label="Min 10 Hz"); ax.axhline(MLMusicToSafeStimulation.SAFETY_MAX_FREQ, color="r", ls="--", alpha=0.5, label=f"Max {MLMusicToSafeStimulation.SAFETY_MAX_FREQ:.0f} Hz")
     ax.set_title("Pulse Frequency Over Time"); ax.set_ylabel("Freq (Hz)"); ax.set_xlabel("Time (s)")
     ax.legend(fontsize=7); ax.grid(True)
 
@@ -594,11 +601,47 @@ def _render_viewer_png(res):
     return _fig_png(fig, dpi=90)
 
 
+def _render_hero_png(res, music_name):
+    """Clean, presentation-style chart: pulse frequency over the whole song + pulse strength underneath."""
+    sp, dur = res["stim_params"], res["dur_sec"]
+    limit = MLMusicToSafeStimulation.SAFETY_MAX_FREQ
+    t = np.asarray(sp["timestamps"], dtype=float) / 60.0
+    on = np.asarray(sp["binary_sequence"]) == 1
+    f = np.where(on, np.asarray(sp["frequencies"], dtype=float), 0.0)
+    a = np.asarray(sp["amplitudes"], dtype=float)
+    ink, grid = "#334155", "#E2E8F0"
+
+    fig = Figure(figsize=(12, 5.0))
+    gs = fig.add_gridspec(2, 1, height_ratios=[3, 1.15], hspace=0.14)
+    ax = fig.add_subplot(gs[0]); ax2 = fig.add_subplot(gs[1], sharex=ax)
+    ax.fill_between(t, f, step="post", color="#7C3AED", alpha=0.22)
+    ax.step(t, f, where="post", color="#6D28D9", lw=1.6)
+    ax.axhline(limit, color="#EF4444", ls="--", lw=1.4)
+    ax.text(0.995, limit, f" {limit:.0f} Hz safety limit", color="#EF4444", fontsize=9, fontweight="bold",
+            ha="right", va="bottom", transform=ax.get_yaxis_transform())
+    ax.set_ylim(0, limit * 1.12); ax.set_ylabel("Pulse frequency (Hz)", color=ink)
+    ax.set_title(f"Pulse for “{music_name}”  ·  {dur/60:.2f} min", loc="left", fontsize=12.5, fontweight="bold", color=ink)
+    ax2.fill_between(t, a, step="post", color="#4361EE", alpha=0.25)
+    ax2.step(t, a, where="post", color="#3B5BDB", lw=1.2)
+    ax2.set_ylim(0, 0.115); ax2.set_ylabel("Strength", color=ink); ax2.set_xlabel("Time (minutes)", color=ink)
+    ax.tick_params(labelbottom=False)
+    for axx in (ax, ax2):
+        axx.set_xlim(0, max(t.max() if len(t) else 1.0, dur / 60.0))
+        axx.grid(True, color=grid, lw=0.8); axx.set_axisbelow(True)
+        axx.tick_params(colors=ink, labelsize=9)
+        for sp_name in ("top", "right"):
+            axx.spines[sp_name].set_visible(False)
+        for sp_name in ("left", "bottom"):
+            axx.spines[sp_name].set_color(grid)
+    return _fig_png(fig, dpi=110)
+
+
 def _pulse_stats(res):
     sp = res["stim_params"]
     desat_ms = MLMusicToSafeStimulation.DESAT_CHUNKS * ES_CHUNK / ES_SR * 1000
     return {"duration_sec": res["dur_sec"], "avg_freq_hz": float(np.mean(sp["frequencies"])),
-            "avg_amp": float(np.mean(sp["amplitudes"])), "pct_active": float(np.mean(sp["binary_sequence"]) * 100),
+            "avg_amp": float(np.mean(sp["amplitudes"])),
+            "max_freq_hz": float(np.max(sp["frequencies"])), "pct_active": float(np.mean(sp["binary_sequence"]) * 100),
             "desat_ms": float(desat_ms), "bpm": float(res["features"]["bpm"]),
             "psd_peak_hz": float(res["features"]["psd_peak_frequency"])}
 
@@ -631,11 +674,12 @@ def _build_pulse_package(res, music_name):
     meta = {"music_name": music_name, "source": res["source"], "full_duration_sec": res["dur_sec"],
             "sample_rate": ES_SR, "signal_type": "Experimental Software Simulation Waveform",
             "safety_standard": "Experimental bench prototype - NOT VALIDATED FOR USE ON A PERSON",
-            "freq_range_Hz": [10, 50], "amplitude_range": [0.01, 0.1],
+            "freq_range_Hz": [MLMusicToSafeStimulation.SAFETY_MIN_FREQ, MLMusicToSafeStimulation.SAFETY_MAX_FREQ], "amplitude_range": [0.01, 0.1],
             "avg_frequency_Hz": stats["avg_freq_hz"], "avg_amplitude": stats["avg_amp"],
             "pct_active": stats["pct_active"]}
-    return {"stats": stats, "viewer_png": _render_viewer_png(res),
+    return {"stats": stats, "hero_png": _render_hero_png(res, music_name), "viewer_png": _render_viewer_png(res),
             "preview_wav": _audible_preview_wav(res), "stim_wav": _wav_bytes(res["stim_out"]), "fm_wav": _wav_bytes(res["fm_out"]),
+            "raw_audio_bytes": _wav_bytes(res["stim_out"]),
             "json": json.dumps(meta, indent=2).encode("utf-8")}
 
 # --------------------------------------------------------------
@@ -663,8 +707,11 @@ _STATE_DEFAULTS = [
     ("rr_saved", []), ("rr_features_latest", None),
     ("pulse_status", {}), ("pulse_port", "COM3"), ("pulse_baud", 115200),
     ("es_analysis", {}), ("pulse_results", {}), ("auto_pulse_results", {}),
+    ("song_wavs", {}), ("upload_pulse_results", {}),
     ("stress_score", None), ("stress_source", None), ("stress_detail", None),
     ("checkin_done", False),
+    ("rating_saved", {}), ("fb_learn_info", None),
+    ("rec_meta", {}),
 ]
 for key, default in _STATE_DEFAULTS:
     if key not in st.session_state:
@@ -678,7 +725,7 @@ def _reset_session_state():
         st.session_state[k] = d if not isinstance(d, (list, dict)) else type(d)()
     st.session_state["pool"] = pd.DataFrame()
     for k in list(st.session_state.keys()):
-        if k.startswith(("fb_done_", "sess_fb_done_", "rate_", "phq4_", "pss4_", "login_")):
+        if k.startswith(("fb_done_", "sess_fb_done_", "rate_", "phq4_", "pss4_", "login_", "ms_")):
             del st.session_state[k]
 
 
@@ -1315,6 +1362,392 @@ def _select_recommendations(pool, n=5):
     return chosen
 
 
+# --------------------------------------------------------------
+# Song rating feedback (0-5): saved to MongoDB + used to re-rank future recommendations
+# --------------------------------------------------------------
+FB_NEUTRAL = 2.5                                   # rating 2.5 = neutral; 0 -> -1.0, 5 -> +1.0
+FB_W_SONG, FB_W_ATTR, FB_W_GLOBAL = 0.45, 0.30, 0.15
+FB_K_SONG, FB_K_ATTR, FB_K_GLOBAL = 0.5, 2.0, 5.0  # shrinkage: few ratings -> gentle effect
+FB_RECENCY_DECAY = 0.95                            # newer ratings count slightly more
+FB_ATTR_KIND_W = {"artist": 0.5, "genre": 0.3, "tempo": 0.2}
+
+
+def _song_key(row):
+    """Stable key for a song (song_id if present, else song|artist). Works for dicts and Series."""
+    sid = row.get("song_id")
+    sid_s = "" if sid is None else str(sid).strip()
+    if sid_s and sid_s.lower() not in ("nan", "none"):
+        return sid_s
+    return f"{_norm(row.get('song', ''))}|{_norm(row.get('artist', ''))}"
+
+
+def _tempo_bucket(value):
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(v):
+        return None
+    return "slow" if v < 80 else "mid" if v < 110 else "fast"
+
+
+def _attr_tokens(row):
+    """(kind, value) taste attributes of a song: artist, each genre, tempo bucket."""
+    tokens = []
+    artist = _norm(row.get("artist", "") or "")
+    if artist:
+        tokens.append(("artist", artist))
+    for g in str(row.get("genre", "") or "").split(","):
+        g = _norm(g)
+        if g:
+            tokens.append(("genre", g))
+    tempo = row.get("tempo")
+    if tempo is None:
+        tempo = row.get("bpm")
+    b = _tempo_bucket(tempo)
+    if b:
+        tokens.append(("tempo", b))
+    return tokens
+
+
+def _save_song_rating(user, song, rating, track_bpm, stress, mood, heart_rate):
+    """Upsert one 0-5 rating per (user, assessment, song) into MongoDB. Returns (ok, message)."""
+    if not db:
+        return False, "MongoDB is not connected."
+    assessment_id = st.session_state.get("assessment_id")
+    if not assessment_id:
+        return False, "No active recommendation set - please click 'Get Recommendations' again."
+    try:
+        rating = int(rating)
+    except (TypeError, ValueError):
+        return False, "Please choose a rating from 0 to 5."
+    if not 0 <= rating <= 5:
+        return False, "Rating must be between 0 and 5."
+
+    utc, ist = _utc_iso(), _now_ist_str()
+    fields = _clean({
+        "session_id": st.session_state.get("session_id"),
+        "session_number": st.session_state.get("session_number"),
+        "song": song.get("song"), "artist": song.get("artist"), "genre": song.get("genre"),
+        "tempo": track_bpm,
+        "rating": rating,
+        "rating_centered": round((rating - FB_NEUTRAL) / FB_NEUTRAL, 4),
+        "stress_at_rating": stress, "mood_at_rating": mood, "heart_rate_at_rating": heart_rate,
+        "timestamp": utc, "timestamp_ist": ist,
+    })
+    try:
+        db.recommendation_feedback.update_one(
+            {"user": user, "assessment_id": assessment_id, "song_id": _song_key(song)},
+            {"$set": fields, "$setOnInsert": {"first_rated_utc": utc}},
+            upsert=True,
+        )
+    except PyMongoError as exc:
+        return False, f"Rating could not be saved to MongoDB ({exc})."
+    return True, "Rating saved."
+
+
+def _load_feedback_profile(user):
+    """This user's past ratings (oldest first) + other users' per-song rating totals."""
+    rows, glob = [], {}
+    if not db:
+        return rows, glob
+    try:
+        rows = list(db.recommendation_feedback.find(
+            {"user": user, "rating": {"$type": "number"}},
+            {"_id": 0, "song_id": 1, "song": 1, "artist": 1, "genre": 1, "tempo": 1,
+             "rating": 1, "timestamp": 1}))
+        rows.sort(key=lambda r: str(r.get("timestamp", "")))
+        for d in db.recommendation_feedback.aggregate([
+            {"$match": {"user": {"$ne": user}, "rating": {"$type": "number"}}},
+            {"$group": {"_id": "$song_id",
+                        "s": {"$sum": {"$subtract": ["$rating", FB_NEUTRAL]}},
+                        "n": {"$sum": 1}}},
+        ]):
+            if d.get("_id") is not None:
+                glob[str(d["_id"])] = (float(d["s"]) / FB_NEUTRAL, int(d["n"]))
+    except Exception:
+        return [], {}
+    return rows, glob
+
+
+def _apply_feedback_learning(pool, user):
+    """Re-rank the candidate pool using what this user (and, lightly, other users) rated before.
+    Learns three things: the exact song, the song's artist/genre/tempo taste profile, and the
+    crowd's average rating. No ratings yet -> pool is returned unchanged."""
+    pool = pool.copy().reset_index(drop=True)
+    pool["feedback_bonus"] = 0.0
+    rows, glob = _load_feedback_profile(user)
+    info = {"n_ratings": len(rows), "n_global": int(sum(n for _, n in glob.values()))}
+    if pool.empty or (not rows and not glob):
+        return pool, info
+
+    pool["final_score"] = pd.to_numeric(pool["final_score"], errors="coerce")
+    scores = pool["final_score"].dropna()
+    spread = float(scores.max() - scores.min()) if len(scores) > 1 and scores.max() > scores.min() else 1.0
+
+    song_sum, song_w, attr_sum, attr_w = {}, {}, {}, {}
+    n = len(rows)
+    for idx, r in enumerate(rows):
+        w = FB_RECENCY_DECAY ** (n - 1 - idx)
+        c = (float(r["rating"]) - FB_NEUTRAL) / FB_NEUTRAL
+        sk = _song_key(r)
+        song_sum[sk] = song_sum.get(sk, 0.0) + w * c
+        song_w[sk] = song_w.get(sk, 0.0) + w
+        for tok in _attr_tokens(r):
+            attr_sum[tok] = attr_sum.get(tok, 0.0) + w * c
+            attr_w[tok] = attr_w.get(tok, 0.0) + w
+
+    bonuses = []
+    for _, row in pool.iterrows():
+        sk = _song_key(row)
+        direct = song_sum[sk] / (song_w[sk] + FB_K_SONG) if sk in song_w else 0.0
+
+        by_kind = {}
+        for tok in _attr_tokens(row):
+            if tok in attr_w:
+                by_kind.setdefault(tok[0], []).append(attr_sum[tok] / (attr_w[tok] + FB_K_ATTR))
+        if by_kind:
+            tot_w = sum(FB_ATTR_KIND_W[k] for k in by_kind)
+            attr = sum(FB_ATTR_KIND_W[k] * float(np.mean(v)) for k, v in by_kind.items()) / tot_w
+        else:
+            attr = 0.0
+
+        g = glob.get(sk)
+        crowd = g[0] / (g[1] + FB_K_GLOBAL) if g else 0.0
+
+        bonuses.append(spread * (FB_W_SONG * direct + FB_W_ATTR * attr + FB_W_GLOBAL * crowd))
+
+    pool["feedback_bonus"] = np.asarray(bonuses, dtype=float)
+    ok = pool["final_score"].notna()
+    pool.loc[ok, "final_score"] = pool.loc[ok, "final_score"] + pool.loc[ok, "feedback_bonus"]
+    return pool, info
+
+
+# --------------------------------------------------------------
+# Rule: recommendation #1 is ALWAYS a classical raga-based track
+# --------------------------------------------------------------
+RAGA_KEYWORDS = re.compile(
+    r"\bra+g(?:a|as|am|ini|inis)?\b|\bragam\b|hindustani|carnatic|dhrupad|khayal|bhairav\w*|yaman|"
+    r"malkauns|darbari|bhupali|todi|bageshri|bihag|jaijaiwanti|puriya|marwa", re.I)
+
+
+def _is_raga_based(row):
+    """True when a track is classical / raga based (raga column, 'classical' genre, or raga name in title/genre)."""
+    def g(k):
+        v = row.get(k, "")
+        if v is None or (isinstance(v, float) and not np.isfinite(v)):
+            return ""
+        return str(v)
+    if g("raga").strip():
+        return True
+    genre = g("genre").lower()
+    if "classical" in genre and "western" not in genre:
+        return True
+    return bool(RAGA_KEYWORDS.search(f"{genre} {g('song')}"))
+
+
+def _ensure_raga_first(chosen, pool, n=5):
+    """Guarantee that the first recommended track is raga based.
+    1) already raga-based -> unchanged.  2) else take the best-scoring raga track in the candidate pool
+    (scores already include research-evidence and your feedback learning).  3) else fall back to the
+    research-paper raga stimulus (Raag Bhairavi)."""
+    if chosen is None or len(chosen) == 0:
+        return chosen
+    chosen = chosen.copy().reset_index(drop=True)
+    if _is_raga_based(chosen.iloc[0]):
+        return chosen.head(n)
+
+    first = None
+    if pool is not None and len(pool):
+        pool = pool.copy().reset_index(drop=True)
+        mask = pool.apply(_is_raga_based, axis=1)
+        cand = pool[mask]
+        if len(cand):
+            fs = pd.to_numeric(cand["final_score"], errors="coerce").fillna(-np.inf)
+            first = pd.DataFrame([cand.loc[fs.idxmax()]])
+
+    if first is None:
+        t = RESEARCH_PAPER_TRACKS[0]
+        vals = {c: np.nan for c in chosen.columns}
+        fs_max = np.nan
+        if pool is not None and len(pool) and "final_score" in pool.columns:
+            fs_max = pd.to_numeric(pool["final_score"], errors="coerce").max()
+        vals.update({"song_id": t["song_id"], "song": t["song"], "artist": t["artist"], "genre": t["genre"],
+                     "tempo": 70.0, "final_score": fs_max, "research_source": True,
+                     "evidence_level": t["evidence_level"], "evidence_key": t["evidence_key"],
+                     "raga": t["raga"], "source_url": t["source_url"], "source_name": t["source_name"]})
+        first = pd.DataFrame([vals])
+
+    key = _song_key(first.iloc[0])
+    rest = chosen[chosen.apply(_song_key, axis=1) != key].head(n - 1)
+    return pd.concat([first, rest], ignore_index=True)
+
+
+# --------------------------------------------------------------
+# Singer selection + listening-time (morning / afternoon / evening / night) recommendations
+#   * singer dropdown is built automatically from the dataset's artist column
+#   * with a singer chosen: Track #1 = raga-based pick (as before) + 4 songs by that singer
+#   * listening time adds a bonus to final_score (tempo / energy / raga-name fit) BEFORE selection,
+#     so every existing scoring layer (models, research evidence, feedback learning) is untouched
+# --------------------------------------------------------------
+ANY_SINGER = "🎤 Any singer (let MuSync choose)"
+TIME_AUTO = "🕒 Auto (use current time)"
+TIME_SLOTS = ["Morning", "Afternoon", "Evening", "Night"]
+TIME_SLOT_ICON = {"Morning": "🌅", "Afternoon": "☀️", "Evening": "🌇", "Night": "🌙"}
+SINGER_SONG_COUNT = 4
+TIME_BONUS_WEIGHT = 0.25          # same scale as the research-evidence bonus (fraction of the score spread)
+
+# tempo = preferred BPM window, energy = preferred 0-1 energy window (used only if the dataset has an
+# energy column), words = raga names / genre words that suit the time of day
+TIME_SLOT_PROFILES = {
+    "Morning": {"tempo": (80, 115), "energy": (0.35, 0.70),
+                "words": r"bhairav\w*|todi|lalit|ahir|bilaskhani|ramkali|devotional|bhajan|morning|sunrise|"
+                         r"fresh|peace|acoustic|sufi"},
+    "Afternoon": {"tempo": (95, 130), "energy": (0.50, 0.85),
+                  "words": r"sarang|bhimpalasi|multani|madhuvanti|pop|dance|upbeat|happy|energetic|bollywood|"
+                           r"focus"},
+    "Evening": {"tempo": (80, 115), "energy": (0.30, 0.65),
+                "words": r"yaman|puriya|marwa|shree|kalyan|bhoop\w*|bhupali|ghazal|romantic|soft|lounge|"
+                         r"unplugged|melod\w*"},
+    "Night": {"tempo": (50, 80), "energy": (0.05, 0.40),
+              "words": r"malkauns|darbari|bageshri|bihag|bhairavi|jaijaiwanti|lullaby|sleep|calm|ambient|"
+                       r"instrumental|meditat\w*|soothing|classical|ghazal|slow"},
+}
+_SINGER_SPLIT = re.compile(r"\s*(?:,|;|/|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b)\s*", re.I)
+
+
+def _current_time_slot(now=None):
+    """Morning 05-11, Afternoon 12-16, Evening 17-20, Night 21-04 (India Standard Time)."""
+    h = (now or datetime.now(ZoneInfo("Asia/Kolkata"))).hour
+    if 5 <= h < 12:
+        return "Morning"
+    if 12 <= h < 17:
+        return "Afternoon"
+    if 17 <= h < 21:
+        return "Evening"
+    return "Night"
+
+
+def _artist_tokens(value):
+    """'A, B feat. C' -> ['A', 'B', 'C'] (so collaborations also show under each singer)."""
+    s = "" if value is None else str(value).strip()
+    if not s or s.lower() == "nan":
+        return []
+    parts = [p.strip() for p in _SINGER_SPLIT.split(s) if p and p.strip()]
+    return parts or [s]
+
+
+@st.cache_data(show_spinner=False)
+def _singer_options(_df, n_rows):
+    """Sorted, de-duplicated singer names found in the dataset (n_rows only keys the cache)."""
+    if _df is None or "artist" not in _df.columns:
+        return []
+    seen = {}
+    for v in _df["artist"].dropna():
+        for tok in _artist_tokens(v):
+            k = _norm(tok)
+            if k and k not in seen:
+                seen[k] = tok
+    return sorted(seen.values(), key=_norm)
+
+
+def _singer_mask(frame, singer):
+    """Boolean mask of rows whose artist field is, or includes, the chosen singer."""
+    if frame is None or "artist" not in frame.columns:
+        return pd.Series(False, index=getattr(frame, "index", None))
+    target = _norm(singer)
+    return frame["artist"].map(lambda v: target in {_norm(x) for x in _artist_tokens(v)} or _norm(v) == target)
+
+
+def _range_fit(values, lo, hi, slack):
+    """1.0 inside [lo, hi], falling linearly to 0 at `slack` outside it."""
+    v = pd.to_numeric(values, errors="coerce")
+    dist = np.where(v < lo, lo - v, np.where(v > hi, v - hi, 0.0))
+    return pd.Series(np.clip(1.0 - dist / slack, 0.0, 1.0), index=values.index).where(v.notna())
+
+
+def _apply_time_of_day(pool, slot):
+    """Adds time_fit (0-1) and time_bonus columns and raises final_score for tracks that suit `slot`."""
+    pool = pool.copy()
+    pool["time_fit"] = 0.0
+    pool["time_bonus"] = 0.0
+    prof = TIME_SLOT_PROFILES.get(slot)
+    if not prof or pool.empty or "final_score" not in pool.columns:
+        return pool
+
+    parts, weights = [], []
+    tempo_col = next((c for c in ("tempo", "bpm") if c in pool.columns), None)
+    if tempo_col:
+        parts.append(_range_fit(pool[tempo_col], *prof["tempo"], slack=40.0).fillna(0.5)); weights.append(0.5)
+    if "energy" in pool.columns:
+        e = pd.to_numeric(pool["energy"], errors="coerce")
+        if e.notna().any() and float(e.max()) > 1.5:
+            e = e / 100.0
+        parts.append(_range_fit(e, *prof["energy"], slack=0.5).fillna(0.5)); weights.append(0.2)
+    text = (pool["genre"].fillna("").astype(str) if "genre" in pool.columns else pd.Series("", index=pool.index))
+    text = text + " " + (pool["song"].fillna("").astype(str) if "song" in pool.columns else "")
+    text = text + " " + (pool["raga"].fillna("").astype(str) if "raga" in pool.columns else "")
+    parts.append(text.str.contains(prof["words"], case=False, regex=True).astype(float)); weights.append(0.3)
+
+    fit = sum(p * w for p, w in zip(parts, weights)) / float(sum(weights))
+    pool["time_fit"] = fit.astype(float).clip(0, 1)
+
+    fs = pd.to_numeric(pool["final_score"], errors="coerce")
+    scores = fs.dropna()
+    spread = float(scores.max() - scores.min()) if len(scores) > 1 and scores.max() > scores.min() else 1.0
+    pool["time_bonus"] = TIME_BONUS_WEIGHT * spread * pool["time_fit"]
+    ok = fs.notna()
+    pool.loc[ok, "final_score"] = fs[ok] + pool.loc[ok, "time_bonus"]
+    return pool
+
+
+def _tag_default_roles(chosen):
+    """Default (no singer) mode: label Track #1 as the raga pick, the rest as top picks."""
+    chosen = chosen.copy().reset_index(drop=True)
+    chosen["rec_role"] = ["raga" if i == 0 else "top" for i in range(len(chosen))]
+    return chosen
+
+
+def _select_singer_and_raga(pool, singer, n_singer=SINGER_SONG_COUNT):
+    """Track #1 = the same raga-based pick the app always produced; then `n_singer` songs by `singer`.
+    If the singer has fewer songs than needed, the best remaining pool tracks fill the gap."""
+    pool = pool.copy().reset_index(drop=True)
+    top = _select_recommendations(pool, n=5)
+    try:
+        top = _ensure_raga_first(top, pool, n=5)
+    except Exception:
+        pass
+    raga_df = top.head(1).copy().reset_index(drop=True)
+    raga_df["rec_role"] = "raga"
+    used = {_song_key(raga_df.iloc[0])}
+
+    keys = pool.apply(_song_key, axis=1)
+    dup = keys.duplicated()
+    sp = pool[_singer_mask(pool, singer) & ~keys.isin(used) & ~dup]
+    parts = [raga_df]
+    got = 0
+    if len(sp):
+        sc = _select_recommendations(sp, n=n_singer).head(n_singer).copy()
+        if len(sc) < min(n_singer, len(sp)):                  # top up if the selector returned fewer
+            have = {_song_key(r) for _, r in sc.iterrows()}
+            extra = sp[~sp.apply(_song_key, axis=1).isin(have)]
+            extra = extra.sort_values("final_score", ascending=False).head(min(n_singer, len(sp)) - len(sc))
+            sc = pd.concat([sc, extra], ignore_index=True)
+        sc["rec_role"] = "singer"
+        parts.append(sc)
+        used |= {_song_key(r) for _, r in sc.iterrows()}
+        got = len(sc)
+    missing = n_singer - got
+    if missing > 0:
+        rest = pool[~keys.isin(used) & ~dup]
+        if len(rest):
+            fc = _select_recommendations(rest, n=missing).head(missing).copy()
+            fc["rec_role"] = "filler"
+            parts.append(fc)
+    out = pd.concat(parts, ignore_index=True)
+    return out, {"singer_found": int(len(sp)), "shortfall": int(max(0, missing))}
+
+
 USER_PAGES = [
     ("Dashboard", "🏠 Home"),
     ("Profile", "📝 1 · My Profile"),
@@ -1553,6 +1986,22 @@ elif page == "Music Preference & Recommendation":
     stress = int(round(stress_float))
     st.caption(f"Stress score used for recommendations: **{stress}/100** ({_stress_band(stress)})")
 
+    # ---------- singer + listening-time selection (options come straight from the dataset) ----------
+    _singer_list = _singer_options(df, len(df)) if isinstance(df, pd.DataFrame) and not df.empty else []
+    _sel_c1, _sel_c2 = st.columns(2)
+    with _sel_c1:
+        singer_choice = st.selectbox(
+            "🎤 Choose a singer", [ANY_SINGER] + _singer_list, key="ms_singer_sel",
+            help="Type to search. With a singer selected you get 1 raga-based track + 4 songs by that singer.")
+    with _sel_c2:
+        time_choice = st.selectbox(
+            "🕒 When are you listening?", [TIME_AUTO] + TIME_SLOTS, key="ms_time_sel",
+            help="Morning 5–12 · Afternoon 12–17 · Evening 17–21 · Night 21–5 (India time).")
+    time_slot = _current_time_slot() if time_choice == TIME_AUTO else time_choice
+    st.caption(f"{TIME_SLOT_ICON[time_slot]} Music will be tuned for **{time_slot.lower()}** listening"
+               f"{' (current time)' if time_choice == TIME_AUTO else ''}."
+               + ("" if singer_choice == ANY_SINGER else f" · 🎤 Singer: **{singer_choice}**"))
+
     get_btn = st.button("🎧 Get Recommendations")
 
     if get_btn:
@@ -1604,6 +2053,22 @@ elif page == "Music Preference & Recommendation":
                 st.warning("No candidate tracks were returned.")
                 st.stop()
 
+            # Singer chosen: make sure that singer's songs are candidates (scored like every other track)
+            if singer_choice != ANY_SINGER:
+                try:
+                    _singer_df = df[_singer_mask(df, singer_choice)]
+                    if len(_singer_df):
+                        _extra = rec.build_candidate_pool(
+                            _singer_df, mood, hrv, stress,
+                            profile_doc.get("genre_pref", "Bollywood"),
+                            profile_doc.get("era_pref", "calming songs"),
+                            depression, anxiety, extraversion, physical_qol, social_qol)
+                        if isinstance(_extra, pd.DataFrame) and not _extra.empty:
+                            pool = pd.concat([pool, _extra], ignore_index=True)
+                            pool = pool.loc[~pool.apply(_song_key, axis=1).duplicated()].reset_index(drop=True)
+                except Exception:
+                    pass
+
             score_context = {
                 "mood_state": mood, "hrv": hrv, "stress": stress,
                 "genre_pref": profile_doc.get("genre_pref", "Bollywood"),
@@ -1643,7 +2108,34 @@ elif page == "Music Preference & Recommendation":
             except Exception:
                 pass
 
-            chosen = _select_recommendations(pool, n=5)
+            # Learn from this user's (and other participants') earlier 0-5 ratings
+            try:
+                pool, _fb_info = _apply_feedback_learning(pool, name)
+                st.session_state["fb_learn_info"] = _fb_info
+            except Exception:
+                st.session_state["fb_learn_info"] = None
+
+            # Listening time (morning / afternoon / evening / night) nudges the scores toward suitable music
+            try:
+                pool = _apply_time_of_day(pool, time_slot)
+            except Exception:
+                pass
+
+            _sel_info = {"singer_found": 0, "shortfall": 0}
+            if singer_choice != ANY_SINGER:
+                # Track #1 = raga-based pick (as before) + 4 songs by the selected singer
+                chosen, _sel_info = _select_singer_and_raga(pool, singer_choice, n_singer=SINGER_SONG_COUNT)
+            else:
+                chosen = _select_recommendations(pool, n=5)
+
+                # Rule: the first recommended track must always be classical raga based
+                try:
+                    chosen = _ensure_raga_first(chosen, pool, n=5)
+                except Exception:
+                    pass
+                if chosen is not None and not chosen.empty:
+                    chosen = _tag_default_roles(chosen)
+
             if chosen is None or chosen.empty:
                 st.warning("No tracks selected.")
                 st.stop()
@@ -1651,55 +2143,79 @@ elif page == "Music Preference & Recommendation":
             assessment_id = uuid.uuid4().hex
             st.session_state["assessment_id"] = assessment_id
             st.session_state["got_recs"] = True
+            st.session_state["rec_meta"] = {
+                "singer": None if singer_choice == ANY_SINGER else singer_choice,
+                "slot": time_slot, "auto_time": time_choice == TIME_AUTO,
+                "singer_found": _sel_info.get("singer_found", 0), "shortfall": _sel_info.get("shortfall", 0)}
             st.session_state["recs"] = chosen.to_dict("records")
             st.session_state["pool"] = pool
             st.session_state["es_analysis"] = {}
             st.session_state["pulse_results"] = {}
             st.session_state["auto_pulse_results"] = {}
 
-            # Automatically generate software pulse profile for each recommended track using metadata
-            auto_pulse_results = {}
-            if ES_AVAILABLE:
-                for i, s in enumerate(chosen.to_dict("records")):
-                    track_key = str(s.get("song_id", i))
-                    ukey = f"{assessment_id}_{track_key}_{i}"
-                    try:
-                        track_bpm = float(s.get("tempo", s.get("bpm", 95.0)))
-                    except (TypeError, ValueError):
-                        track_bpm = 110.0 if "energetic" in str(s.get("genre", "")).lower() else 75.0
-                    
-                    known_dur = _get_song_duration_sec(s)
-                    dur_to_use = known_dur if known_dur is not None else 30.0  # fallback base duration if unknown
-                    genre_text = str(s.get("genre", ""))
-                    song_title = f"{s.get('song', 'Track')} — {s.get('artist', '')}"
-                    
-                    try:
-                        res = _run_es_pipeline(track_key, track_bpm, genre_text, None, dur_to_use)
-                        pkg = _build_pulse_package(res, song_title)
-                        pkg["known_duration"] = known_dur
-                        auto_pulse_results[ukey] = pkg
-                    except Exception as exc:
-                        auto_pulse_results[ukey] = {"error": str(exc), "known_duration": known_dur}
-            st.session_state["auto_pulse_results"] = auto_pulse_results
+            st.session_state["song_wavs"] = {}
+            st.session_state["upload_pulse_results"] = {}
+            st.session_state["rating_saved"] = {}
 
         except Exception as exc:
             st.error(f"Recommendation generation failed ({exc})")
             st.stop()
 
     if st.session_state.get("recs"):
-        st.markdown("### 🎶 Recommended Tracks & Automatic Pulse Profiles")
-        st.warning(
-            "⚠️ **Experimental Software Simulation** — Not validated for use on a person. "
-            "Pulse profiles and WAV exports are generated automatically from metadata as software simulations for bench testing only."
-        )
+        import html as _html
+        st.markdown("""
+<style>
+.ms-head{display:flex;align-items:center;gap:12px;margin-bottom:4px}
+.ms-rank{flex:0 0 38px;height:38px;border-radius:50%;display:flex;align-items:center;justify-content:center;
+  color:#fff;font-weight:800;background:linear-gradient(135deg,#7C3AED,#4361EE);box-shadow:0 4px 12px rgba(99,102,241,.35)}
+.ms-title{font-size:1.28rem;font-weight:800;line-height:1.25}
+.ms-artist{opacity:.72;font-size:.95rem}
+.ms-chip{display:inline-block;padding:3px 11px;border-radius:999px;font-size:.78rem;font-weight:600;margin:6px 6px 0 0;
+  background:rgba(124,58,237,.10);color:#5B21B6;border:1px solid rgba(124,58,237,.25)}
+.ms-steps{display:flex;gap:8px;margin:2px 0 12px}
+.ms-step{flex:1;padding:9px 8px;border-radius:12px;font-size:.8rem;font-weight:700;text-align:center;
+  border:1.5px solid rgba(128,128,128,.28);opacity:.55}
+.ms-step.active{opacity:1;border-color:#7C3AED;background:rgba(124,58,237,.10);color:#5B21B6}
+.ms-step.done{opacity:1;border-color:#10B981;background:rgba(16,185,129,.12);color:#047857}
+.ms-tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:8px 0 14px}
+.ms-tile{padding:14px 16px;border-radius:16px;background:rgba(255,255,255,.75);border:1px solid rgba(124,58,237,.18);
+  box-shadow:0 2px 10px rgba(80,70,160,.08)}
+.ms-tile .v{font-size:1.7rem;font-weight:800;color:#4C1D95;line-height:1.1}
+.ms-tile .l{font-size:.78rem;font-weight:600;opacity:.7;margin-top:2px}
+.ms-ok{padding:10px 14px;border-radius:12px;background:rgba(16,185,129,.12);border:1px solid rgba(16,185,129,.35);
+  color:#065F46;font-weight:600;margin-bottom:10px}
+@media (max-width:700px){.ms-tiles{grid-template-columns:repeat(2,1fr)}}
+</style>""", unsafe_allow_html=True)
 
-        if "auto_pulse_results" not in st.session_state:
-            st.session_state["auto_pulse_results"] = {}
+        st.markdown("### 🎶 Your Recommended Tracks")
+        st.caption("Follow the three steps on each track: **① create the WAV → ② upload it → ③ see its pulse**.")
+        st.info("⚠️ Experimental software simulation — not validated for use on a person. For bench testing only.")
+        st.caption("🪔 Track #1 is always a classical raga-based piece.")
+        _meta = st.session_state.get("rec_meta") or {}
+        if _meta.get("slot"):
+            _msg = (f"{TIME_SLOT_ICON.get(_meta['slot'], '🕒')} Tuned for **{str(_meta['slot']).lower()}** listening"
+                    f"{' (current time)' if _meta.get('auto_time') else ''}")
+            if _meta.get("singer"):
+                _msg += f" · 🎤 Singer: **{_meta['singer']}** (1 raga pick + {SINGER_SONG_COUNT} songs)"
+            st.caption(_msg)
+        if _meta.get("singer") and _meta.get("shortfall"):
+            st.info(f"The dataset has only {_meta.get('singer_found', 0)} more song(s) by **{_meta['singer']}**, "
+                    f"so {_meta['shortfall']} similar track(s) were added to complete your list.")
+        _fb = st.session_state.get("fb_learn_info")
+        if _fb and (_fb.get("n_ratings") or _fb.get("n_global")):
+            st.caption(f"🧠 These picks were adjusted using your {_fb.get('n_ratings', 0)} earlier rating(s)"
+                       f" and {_fb.get('n_global', 0)} rating(s) from other participants.")
+        LIMIT_HZ = MLMusicToSafeStimulation.SAFETY_MAX_FREQ
+
+        def _tile(value, label):
+            return f'<div class="ms-tile"><div class="v">{value}</div><div class="l">{label}</div></div>'
+
+        for k_ in ("song_wavs", "upload_pulse_results"):
+            if k_ not in st.session_state:
+                st.session_state[k_] = {}
 
         for i, s in enumerate(st.session_state["recs"]):
             card_open()
-            col_info, col_pulse_ui = st.columns([1.2, 1])
-
             try:
                 track_bpm = float(s.get("tempo", s.get("bpm", 95.0)))
             except (TypeError, ValueError):
@@ -1709,54 +2225,177 @@ elif page == "Music Preference & Recommendation":
             track_key = str(s.get("song_id", i))
             ukey = f"{st.session_state.get('assessment_id', 'na')}_{track_key}_{i}"
             song_title = f"{s.get('song', 'Track')} — {s.get('artist', '')}"
+            safe_name = re.sub(r'[^A-Za-z0-9_-]+', '_', str(s.get('song', 'track')))[:40]
             known_dur = _get_song_duration_sec(s)
 
-            # Ensure auto-generation if missing
-            if ukey not in st.session_state["auto_pulse_results"] and ES_AVAILABLE:
-                try:
-                    dur_to_use = known_dur if known_dur is not None else 30.0
-                    res = _run_es_pipeline(track_key, track_bpm, str(s.get("genre", "")), None, dur_to_use)
-                    pkg = _build_pulse_package(res, song_title)
-                    pkg["known_duration"] = known_dur
-                    st.session_state["auto_pulse_results"][ukey] = pkg
-                except Exception as exc:
-                    st.session_state["auto_pulse_results"][ukey] = {"error": str(exc), "known_duration": known_dur}
+            # ---------- header ----------
+            genres = [g.strip().title() for g in str(s.get("genre", "General")).split(",") if g.strip()][:3] or ["General"]
+            chips = "".join(f'<span class="ms-chip">{_html.escape(g)}</span>' for g in genres)
+            chips += f'<span class="ms-chip">🥁 {track_bpm:.0f} BPM</span>'
+            _role = s.get("rec_role")
+            if _role == "raga":
+                chips += '<span class="ms-chip">🪔 Raga pick</span>'
+            elif _role == "singer":
+                chips += f'<span class="ms-chip">🎤 {_html.escape(str((st.session_state.get("rec_meta") or {}).get("singer", "")))}</span>'
+            elif _role == "filler":
+                chips += '<span class="ms-chip">✨ Similar pick</span>'
+            _slot_ = (st.session_state.get("rec_meta") or {}).get("slot")
+            if _slot_:
+                chips += f'<span class="ms-chip">{TIME_SLOT_ICON.get(_slot_, "🕒")} {_html.escape(str(_slot_))}</span>'
+            if known_dur is not None:
+                chips += f'<span class="ms-chip">⏱️ {int(known_dur // 60)}:{int(known_dur % 60):02d}</span>'
+            st.markdown(
+                f'<div class="ms-head"><div class="ms-rank">{i+1}</div><div>'
+                f'<div class="ms-title">{_html.escape(str(s.get("song", "")))}</div>'
+                f'<div class="ms-artist">{_html.escape(str(s.get("artist", "")))}</div></div></div>{chips}',
+                unsafe_allow_html=True)
 
-            pkg = st.session_state["auto_pulse_results"].get(ukey)
+            col_info, col_work = st.columns([1, 1.5], gap="large")
+            pkg_show = None
 
             with col_info:
-                st.markdown(f"#### {i+1}. {s['song']} — {s['artist']}")
-                st.caption(f"Genre: {s.get('genre', 'General')} | Tempo: {track_bpm:.0f} BPM")
-                if known_dur is not None:
-                    st.caption(f"⏱️ Known Song Duration: {known_dur:.1f} seconds ({known_dur/60:.2f} min)")
-                else:
-                    st.warning("⚠️ Song duration unavailable in metadata. No arbitrary duration value was invented.")
+                st.markdown("**Reference pulse for this track**")
+                st.markdown(f'<div class="ms-tiles" style="grid-template-columns:repeat(2,1fr)">'
+                            f'{_tile(f"{freq_hz} Hz", "Frequency")}{_tile(f"{period_ms} ms", "Period")}</div>',
+                            unsafe_allow_html=True)
+                st.caption(f"Hard safety limit: {LIMIT_HZ:.0f} Hz")
                 st.markdown(f"[🎧 Open on Spotify]({spotify_link(s['song'], s['artist'])})")
 
-            with col_pulse_ui:
-                st.markdown("**⚙️ Automated Software Pulse Profile**")
-                m1, m2 = st.columns(2)
-                m1.metric("Computed Frequency", f"{freq_hz} Hz")
-                m2.metric("Computed Period", f"{period_ms} ms")
-
-                if not ES_AVAILABLE:
-                    st.error("Scientific libraries (scikit-learn/scipy/matplotlib) missing.")
-                elif pkg and not pkg.get("error"):
-                    st.success("✅ Profile generated automatically from metadata.")
-                    if known_dur is not None:
-                        safe_name = re.sub(r'[^A-Za-z0-9_-]+', '_', str(s.get('song', 'track')))[:40]
-                        st.download_button(
-                            "💾 Download WAV (Matches Known Duration)",
-                            pkg["stim_wav"],
-                            file_name=f"{safe_name}_simulation_pulse.wav",
-                            mime="audio/wav",
-                            key=f"auto_dl_{ukey}",
-                            use_container_width=True
-                        )
+                # ---------- 0-5 rating (saved to MongoDB, used to improve future recommendations) ----------
+                st.markdown("---")
+                st.markdown("**⭐ Rate this recommendation (0–5)**")
+                st.caption("0 = didn't like it at all · 5 = loved it. Your ratings teach MuSync to suggest better music next time.")
+                _prev_rating = st.session_state["rating_saved"].get(ukey)
+                _rate_val = st.radio("Your rating", options=[0, 1, 2, 3, 4, 5],
+                                     index=_prev_rating if _prev_rating is not None else None,
+                                     horizontal=True, key=f"rate_{ukey}", label_visibility="collapsed")
+                _just_saved = False
+                if st.button("💾 Save rating", key=f"save_rate_{ukey}", use_container_width=True):
+                    if _rate_val is None:
+                        st.warning("Please pick a rating from 0 to 5 first.")
                     else:
-                        st.info("ℹ️ Fixed-duration WAV export is unavailable because song duration is missing from metadata.")
-                elif pkg and pkg.get("error"):
-                    st.error(f"Generation error: {pkg['error']}")
+                        _ok, _msg = _save_song_rating(name, s, _rate_val, track_bpm, stress, mood, hrv)
+                        if _ok:
+                            st.session_state["rating_saved"][ukey] = int(_rate_val)
+                            _just_saved = True
+                            st.success(f"Saved: {int(_rate_val)}/5 ✅")
+                        else:
+                            st.error(_msg)
+                if not _just_saved and st.session_state["rating_saved"].get(ukey) is not None:
+                    st.caption(f"✅ Your saved rating: {st.session_state['rating_saved'][ukey]}/5")
+
+            with col_work:
+                if not ES_AVAILABLE:
+                    st.error("Scientific libraries (scikit-learn/scipy/matplotlib) are missing.")
+                    card_close()
+                    continue
+
+                wav_bytes_ = st.session_state["song_wavs"].get(ukey)
+                up = st.file_uploader("Upload the song's WAV", type=["wav"], key=f"up_{ukey}",
+                                      label_visibility="collapsed")
+                pkg = st.session_state["upload_pulse_results"].get(ukey)
+                done1 = wav_bytes_ is not None or up is not None
+                done2 = up is not None
+                done3 = bool(pkg and not pkg.get("error") and up is not None and pkg.get("file_sig") == (up.name, up.size))
+                states = ["done" if done1 else "active",
+                          "done" if done2 else ("active" if done1 else ""),
+                          "done" if done3 else ("active" if done2 else "")]
+                labels = ["① Get WAV (upload yours or create one)", "② Upload WAV", "③ See pulse"]
+                st.markdown('<div class="ms-steps">' + "".join(
+                    f'<div class="ms-step {c}">{("✓ " if c == "done" else "")}{l}</div>'
+                    for c, l in zip(states, labels)) + '</div>', unsafe_allow_html=True)
+
+                # Optional: stand-in WAV generator (only needed when you do not have the song's real WAV)
+                if up is None:
+                    if wav_bytes_ is None:
+                        st.caption("Have the song's WAV? Upload it above. No WAV? Create a stand-in below "
+                                   "(synthetic audio matched to this song's tempo, genre and length — not the real song).")
+                        if known_dur is not None:
+                            make_dur = known_dur
+                            st.caption(f"The stand-in WAV will match this song's length ({known_dur / 60:.1f} min).")
+                        else:
+                            make_dur_min = st.number_input("Song length (minutes) — not in the dataset, please enter it",
+                                                           min_value=0.5, max_value=20.0, value=3.0, step=0.5,
+                                                           format="%.1f", key=f"dur_min_in_{ukey}")
+                            make_dur = float(make_dur_min) * 60.0     # pipeline works in seconds internally
+                        if st.button("🎼 Create stand-in WAV", key=f"mk_wav_{ukey}",
+                                     use_container_width=True):
+                            with st.spinner("Creating your WAV…"):
+                                try:
+                                    audio_ = _synth_proxy_audio(track_bpm, str(s.get("genre", "")), track_key, float(make_dur))
+                                    st.session_state["song_wavs"][ukey] = _wav_bytes(audio_)
+                                    st.rerun()
+                                except Exception as exc:
+                                    st.error(f"WAV creation failed: {exc}")
+                    else:
+                        c_a, c_b = st.columns([1.3, 1])
+                        c_a.success("Stand-in WAV ready — download it, then upload it above 👆")
+                        c_b.download_button("💾 Download WAV", wav_bytes_, file_name=f"{safe_name}.wav",
+                                            mime="audio/wav", key=f"dl_song_{ukey}", use_container_width=True)
+                else:
+                    sig = (up.name, up.size)
+                    if not pkg or pkg.get("file_sig") != sig:
+                        with st.spinner("Listening to the song and building its pulse…"):
+                            try:
+                                res = _run_es_pipeline(track_key, track_bpm, str(s.get("genre", "")),
+                                                       (up.getvalue(), up.name), known_dur, strict_upload=True)
+                                pkg = _build_pulse_package(res, song_title)
+                                pkg["known_duration"] = known_dur
+                            except Exception as exc:
+                                pkg = {"error": str(exc)}
+                            pkg["file_sig"] = sig
+                            st.session_state["upload_pulse_results"][ukey] = pkg
+                        st.rerun()
+                    pkg_show = pkg
+
+            # ---------- result (full width) ----------
+            if pkg_show is not None:
+                st.markdown("---")
+                if pkg_show.get("error"):
+                    st.error(f"Pulse generation error: {pkg_show['error']}")
+                else:
+                    stt = pkg_show["stats"]
+                    tab_o, tab_d, tab_f = st.tabs(["📊 Pulse overview", "🔬 Detailed view", "💾 Files (optional)"])
+                    with tab_o:
+                        st.markdown(
+                            '<div class="ms-tiles">'
+                            + _tile(f"{stt['duration_sec'] / 60:.1f} min", "Pulse length")
+                            + _tile(f"{stt['avg_freq_hz']:.0f} Hz", "Average frequency")
+                            + _tile(f"{stt['max_freq_hz']:.0f} Hz", "Peak frequency")
+                            + _tile(f"{stt['pct_active']:.0f}%", "Time pulse is on")
+                            + '</div>', unsafe_allow_html=True)
+                        if stt["max_freq_hz"] <= LIMIT_HZ:
+                            st.markdown(f'<div class="ms-ok">✅ Safe: peak {stt["max_freq_hz"]:.0f} Hz is within the '
+                                        f'{LIMIT_HZ:.0f} Hz limit — pulse is exactly as long as your song.</div>',
+                                        unsafe_allow_html=True)
+                        st.progress(min(1.0, stt["max_freq_hz"] / LIMIT_HZ),
+                                    text=f"Peak frequency: {stt['max_freq_hz']:.0f} of {LIMIT_HZ:.0f} Hz allowed")
+                        kd = pkg_show.get("known_duration")
+                        if kd is not None and abs(stt["duration_sec"] - kd) > 2.0:
+                            st.warning(f"Your file is {stt['duration_sec'] / 60:.1f} min but the song's listed length is "
+                                       f"{kd / 60:.1f} min — the pulse follows your file.")
+                        st.image(pkg_show["hero_png"], use_container_width=True)
+                        
+                        c_prev, c_raw = st.columns(2)
+                        with c_prev:
+                            st.caption("🔊 **Audible Preview (440 Hz Carrier)**\nModulated tone to hear rhythm on laptop speakers.")
+                            st.audio(pkg_show["preview_wav"], format="audio/wav")
+                        with c_raw:
+                            st.caption("🎧 **Raw Sub-Bass Pulse Signal**\nDirect 10–150 Hz synthesized waveform (best on headphones/bass shaker).")
+                            st.audio(pkg_show["raw_audio_bytes"], format="audio/wav")
+                    with tab_d:
+                        st.caption("Zoom levels: single cycles (0.5 s) → first 10 s → whole song.")
+                        st.image(pkg_show["viewer_png"], use_container_width=True)
+                    with tab_f:
+                        st.caption("Not needed to view the pulse — only if you want the files.")
+                        d1, d2 = st.columns(2)
+                        d1.download_button("💾 Pulse WAV", pkg_show["stim_wav"],
+                                           file_name=f"{safe_name}_pulse_max{int(LIMIT_HZ)}Hz.wav",
+                                           mime="audio/wav", key=f"dl_pulse_{ukey}", use_container_width=True)
+                        d2.download_button("📄 Metadata (JSON)", pkg_show["json"],
+                                           file_name=f"{safe_name}_pulse.json",
+                                           mime="application/json", key=f"dl_json_{ukey}",
+                                           use_container_width=True)
 
             card_close()
 
