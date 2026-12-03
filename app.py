@@ -2111,22 +2111,6 @@ elif page == "Music Preference & Recommendation":
                 st.warning("No candidate tracks were returned.")
                 st.stop()
 
-            # Favourite singers chosen: make sure their songs are candidates (scored like every other track)
-            if singers_choice:
-                try:
-                    _singer_df = df[_singers_mask(df, singers_choice)]
-                    if len(_singer_df):
-                        _extra = rec.build_candidate_pool(
-                            _singer_df, mood, hrv, stress,
-                            profile_doc.get("genre_pref", "Bollywood"),
-                            profile_doc.get("era_pref", "calming songs"),
-                            depression, anxiety, extraversion, physical_qol, social_qol)
-                        if isinstance(_extra, pd.DataFrame) and not _extra.empty:
-                            pool = pd.concat([pool, _extra], ignore_index=True)
-                            pool = pool.loc[~pool.apply(_song_key, axis=1).duplicated()].reset_index(drop=True)
-                except Exception:
-                    pass
-
             score_context = {
                 "mood_state": mood, "hrv": hrv, "stress": stress,
                 "genre_pref": profile_doc.get("genre_pref", "Bollywood"),
@@ -2141,20 +2125,61 @@ elif page == "Music Preference & Recommendation":
             personal_q = np.zeros((100, song_count), dtype=float)
             global_q = np.zeros((100, song_count), dtype=float)
 
-            original_song_ids = None
-            if "song_id" in pool.columns and not pd.api.types.is_numeric_dtype(pool["song_id"]):
-                original_song_ids = pool["song_id"].copy()
-                unique_ids = list(dict.fromkeys(original_song_ids.astype(str).tolist()))
-                numeric_id_map = {song_id: idx for idx, song_id in enumerate(unique_ids)}
-                pool["song_id"] = original_song_ids.astype(str).map(numeric_id_map).astype(int)
+            def _score_candidates(cands):
+                """Exactly the original scoring step (string song_ids -> numeric -> score_pool -> restore)."""
+                cands = cands.copy().reset_index(drop=True)
+                orig_ids = None
+                if "song_id" in cands.columns and not pd.api.types.is_numeric_dtype(cands["song_id"]):
+                    orig_ids = cands["song_id"].copy()
+                    unique_ids = list(dict.fromkeys(orig_ids.astype(str).tolist()))
+                    id_map = {sid: ix for ix, sid in enumerate(unique_ids)}
+                    cands["song_id"] = orig_ids.astype(str).map(id_map).astype(int)
+                scored, _ = rec.score_pool(
+                    cands, score_context, personal_q, global_q,
+                    {"metadata": metadata, "rnn_model": rnn_model, "ncf_model": ncf_model},
+                    lambda: rec.FALLBACK_WEIGHTS, song_count
+                )
+                if orig_ids is not None:
+                    scored["song_id"] = orig_ids.values
+                return scored
 
-            pool, _ = rec.score_pool(
-                pool, score_context, personal_q, global_q,
-                {"metadata": metadata, "rnn_model": rnn_model, "ncf_model": ncf_model},
-                lambda: rec.FALLBACK_WEIGHTS, song_count
-            )
-            if original_song_ids is not None:
-                pool["song_id"] = original_song_ids.values
+            pool = _score_candidates(pool)
+
+            # Favourite singers: the normal candidate pool is filtered by mood/stress/genre, so it can miss a
+            # singer's songs. Fetch ALL of the chosen singers' songs straight from the dataset, score them with
+            # the same models in a separate (isolated) call, then merge them into the pool.
+            _fav_missing = []
+            if singers_choice:
+                _fav_missing = [s_ for s_ in singers_choice if int(_singer_mask(df, s_).sum()) == 0]
+                try:
+                    _sdf = df[_singers_mask(df, singers_choice)]
+                    if len(_sdf):
+                        _have = set(pool.apply(_song_key, axis=1))
+                        _sdf = _sdf[~_sdf.apply(_song_key, axis=1).isin(_have)]
+                    if len(_sdf):
+                        try:
+                            _ep = rec.build_candidate_pool(
+                                _sdf, mood, hrv, stress,
+                                profile_doc.get("genre_pref", "Bollywood"),
+                                profile_doc.get("era_pref", "calming songs"),
+                                depression, anxiety, extraversion, physical_qol, social_qol)
+                        except Exception:
+                            _ep = None
+                        if not isinstance(_ep, pd.DataFrame) or _ep.empty:
+                            _ep = _sdf.copy()                      # bypass the candidate filter
+                        try:
+                            _ep = _score_candidates(_ep)
+                        except Exception:
+                            _ep = _ep.copy().reset_index(drop=True)
+                        _base = pd.to_numeric(pool["final_score"], errors="coerce")
+                        _med = float(_base.median()) if _base.notna().any() else 0.0
+                        if "final_score" not in _ep.columns:
+                            _ep["final_score"] = _med
+                        _ep["final_score"] = pd.to_numeric(_ep["final_score"], errors="coerce").fillna(_med)
+                        pool = pd.concat([pool, _ep], ignore_index=True)
+                        pool = pool.loc[~pool.apply(_song_key, axis=1).duplicated()].reset_index(drop=True)
+                except Exception:
+                    pass
 
             try:
                 pool, _, _ = _apply_research_evidence(
@@ -2204,7 +2229,8 @@ elif page == "Music Preference & Recommendation":
             st.session_state["rec_meta"] = {
                 "singers": list(singers_choice),
                 "slot": time_slot, "auto_time": time_choice == TIME_AUTO,
-                "fav_picked": _sel_info.get("fav_picked", 0), "fav_shortfall": _sel_info.get("fav_shortfall", 0)}
+                "fav_picked": _sel_info.get("fav_picked", 0), "fav_shortfall": _sel_info.get("fav_shortfall", 0),
+                "missing_singers": list(_fav_missing)}
             st.session_state["recs"] = chosen.to_dict("records")
             st.session_state["pool"] = pool
             st.session_state["es_analysis"] = {}
@@ -2260,6 +2286,8 @@ elif page == "Music Preference & Recommendation":
         if _meta.get("singers") and _meta.get("fav_shortfall"):
             st.info(f"The dataset has only {_meta.get('fav_picked', 0)} more song(s) from your favourite singers, "
                     f"so {_meta['fav_shortfall']} slot(s) were filled from your listening behaviour instead.")
+        if _meta.get("missing_singers"):
+            st.warning(f"No songs were found in the dataset for: {', '.join(_meta['missing_singers'])}.")
         _fb = st.session_state.get("fb_learn_info")
         if _fb and (_fb.get("n_ratings") or _fb.get("n_global")):
             st.caption(f"🧠 These picks were adjusted using your {_fb.get('n_ratings', 0)} earlier rating(s)"
