@@ -1585,16 +1585,20 @@ def _ensure_raga_first(chosen, pool, n=5):
 
 # --------------------------------------------------------------
 # Singer selection + listening-time (morning / afternoon / evening / night) recommendations
-#   * singer dropdown is built automatically from the dataset's artist column
-#   * with a singer chosen: Track #1 = raga-based pick (as before) + 4 songs by that singer
+#   * the singer multi-select is built automatically from the dataset's artist column and the user's
+#     favourite singers are saved in their profile (profiles.fav_singers)
+#   * with favourites chosen: 1 raga track + 2 songs from the favourite singers + 2 behaviour-based picks
 #   * listening time adds a bonus to final_score (tempo / energy / raga-name fit) BEFORE selection,
 #     so every existing scoring layer (models, research evidence, feedback learning) is untouched
 # --------------------------------------------------------------
-ANY_SINGER = "🎤 Any singer (let MuSync choose)"
 TIME_AUTO = "🕒 Auto (use current time)"
 TIME_SLOTS = ["Morning", "Afternoon", "Evening", "Night"]
 TIME_SLOT_ICON = {"Morning": "🌅", "Afternoon": "☀️", "Evening": "🌇", "Night": "🌙"}
-SINGER_SONG_COUNT = 4
+TOTAL_RECS = 5
+MIN_RAGA = 1                      # at least 1 raga-based track (always Track #1)
+MIN_FAV = 2                       # at least 2 songs from the user's favourite singers
+# remaining slots (TOTAL_RECS - MIN_RAGA - MIN_FAV = 2) are chosen by the normal scoring, which already
+# learns from the user's behaviour (their 0-5 ratings, taste profile, mood, stress, listening time)
 TIME_BONUS_WEIGHT = 0.25          # same scale as the research-evidence bonus (fraction of the score spread)
 
 # tempo = preferred BPM window, energy = preferred 0-1 energy window (used only if the dataset has an
@@ -1708,44 +1712,72 @@ def _tag_default_roles(chosen):
     return chosen
 
 
-def _select_singer_and_raga(pool, singer, n_singer=SINGER_SONG_COUNT):
-    """Track #1 = the same raga-based pick the app always produced; then `n_singer` songs by `singer`.
-    If the singer has fewer songs than needed, the best remaining pool tracks fill the gap."""
+def _singers_mask(frame, singers):
+    """Rows whose artist field is, or includes, ANY of the chosen singers."""
+    mask = pd.Series(False, index=getattr(frame, "index", None))
+    for s_ in singers or []:
+        mask = mask | _singer_mask(frame, s_).fillna(False).astype(bool)
+    return mask
+
+
+def _select_with_favorites(pool, singers, n=TOTAL_RECS, min_raga=MIN_RAGA, min_fav=MIN_FAV):
+    """n tracks = >=1 raga track (Track #1, chosen exactly as before) + >=2 songs from the favourite singers
+    (best song of each singer first, so several singers all get a turn) + the rest by normal scoring, which
+    carries the user's behaviour (ratings / taste learning). Returns (chosen_df, info)."""
     pool = pool.copy().reset_index(drop=True)
-    top = _select_recommendations(pool, n=5)
+    top = _select_recommendations(pool, n=n)
     try:
-        top = _ensure_raga_first(top, pool, n=5)
+        top = _ensure_raga_first(top, pool, n=n)
     except Exception:
         pass
-    raga_df = top.head(1).copy().reset_index(drop=True)
+    raga_df = top.head(max(1, min_raga)).copy().reset_index(drop=True)
     raga_df["rec_role"] = "raga"
-    used = {_song_key(raga_df.iloc[0])}
+    used = {_song_key(r) for _, r in raga_df.iterrows()}
 
     keys = pool.apply(_song_key, axis=1)
     dup = keys.duplicated()
-    sp = pool[_singer_mask(pool, singer) & ~keys.isin(used) & ~dup]
+    fav_pool = pool[_singers_mask(pool, singers) & ~keys.isin(used) & ~dup].copy()
+    fav_pool["_fs"] = pd.to_numeric(fav_pool["final_score"], errors="coerce").fillna(-np.inf)
+    fav_pool = fav_pool.sort_values("_fs", ascending=False)
+
+    picks = []
+    # round 1: the best remaining song of each favourite singer (highest-scoring singers first)
+    firsts = []
+    for s_ in singers or []:
+        sub = fav_pool[_singer_mask(fav_pool, s_).fillna(False).astype(bool)]
+        if len(sub):
+            firsts.append(sub.iloc[0])
+    firsts.sort(key=lambda r: r["_fs"], reverse=True)
+    for r in firsts:
+        if len(picks) >= min_fav:
+            break
+        k = _song_key(r)
+        if k not in used:
+            picks.append(r); used.add(k)
+    # round 2: still short -> next best favourite-singer songs
+    for _, r in fav_pool.iterrows():
+        if len(picks) >= min_fav:
+            break
+        k = _song_key(r)
+        if k not in used:
+            picks.append(r); used.add(k)
     parts = [raga_df]
-    got = 0
-    if len(sp):
-        sc = _select_recommendations(sp, n=n_singer).head(n_singer).copy()
-        if len(sc) < min(n_singer, len(sp)):                  # top up if the selector returned fewer
-            have = {_song_key(r) for _, r in sc.iterrows()}
-            extra = sp[~sp.apply(_song_key, axis=1).isin(have)]
-            extra = extra.sort_values("final_score", ascending=False).head(min(n_singer, len(sp)) - len(sc))
-            sc = pd.concat([sc, extra], ignore_index=True)
-        sc["rec_role"] = "singer"
-        parts.append(sc)
-        used |= {_song_key(r) for _, r in sc.iterrows()}
-        got = len(sc)
-    missing = n_singer - got
+    if picks:
+        fav_df = pd.DataFrame(picks).drop(columns=["_fs"], errors="ignore").reset_index(drop=True)
+        fav_df["rec_role"] = "fav"
+        parts.append(fav_df)
+
+    # remaining slots: behaviour-based (normal scored ranking, feedback learning already applied)
+    missing = n - sum(len(p) for p in parts)
     if missing > 0:
         rest = pool[~keys.isin(used) & ~dup]
         if len(rest):
-            fc = _select_recommendations(rest, n=missing).head(missing).copy()
-            fc["rec_role"] = "filler"
-            parts.append(fc)
-    out = pd.concat(parts, ignore_index=True)
-    return out, {"singer_found": int(len(sp)), "shortfall": int(max(0, missing))}
+            beh = _select_recommendations(rest, n=missing).head(missing).copy()
+            beh["rec_role"] = "behavior"
+            parts.append(beh)
+    out = pd.concat(parts, ignore_index=True).drop(columns=["_fs"], errors="ignore")
+    return out, {"fav_found": int(len(fav_pool)), "fav_picked": int(len(picks)),
+                 "fav_shortfall": int(max(0, min_fav - len(picks)))}
 
 
 USER_PAGES = [
@@ -1846,6 +1878,7 @@ elif page == "Profile":
         st.write(f"**Age:** {profile_doc.get('age')}")
         st.write(f"**Preferred Genre:** {profile_doc.get('genre_pref')}")
         st.write(f"**Preferred Vibe:** {profile_doc.get('era_pref')}")
+        st.write(f"**Favourite Singers:** {', '.join(profile_doc.get('fav_singers') or []) or 'not set'}")
         if st.button("✏️ Update Profile"):
             st.session_state["editing_profile"] = True
             st.rerun()
@@ -1859,6 +1892,13 @@ elif page == "Profile":
             genre_pref = st.selectbox("Preferred Genre", ["Bollywood", "Hindi Pop", "Ghazal", "Classical"])
             era_pref = st.selectbox("Preferred Vibe", ["60s songs", "90s songs", "Energetic songs", "calming songs", "Classical songs"])
             
+            _all_singers = _singer_options(df, len(df)) if isinstance(df, pd.DataFrame) and not df.empty else []
+            _saved_fav = list(defaults.get("fav_singers") or [])
+            fav_singers = st.multiselect(
+                "🎤 Favourite singers (optional — pick as many as you like)",
+                _all_singers + [x for x in _saved_fav if x not in _all_singers], default=_saved_fav,
+                help="Your recommendations will always include at least 2 songs from these singers.")
+
             st.subheader("🧩 TIPI (Big Five)")
             saved_tipi = defaults.get("tipi", [4] * len(psy.TIPI_ALL))
             tipi = []
@@ -1887,7 +1927,7 @@ elif page == "Profile":
                                or prev_doc.get("whoqol") != whoqol)
             profile_data = {
                 "name": st.session_state.get("username"), "age": int(age),
-                "genre_pref": genre_pref, "era_pref": era_pref,
+                "genre_pref": genre_pref, "era_pref": era_pref, "fav_singers": list(fav_singers),
                 "tipi": tipi, "dass": dass, "whoqol": whoqol,
                 "updated_at_ist": _now_ist_str()
             }
@@ -1986,13 +2026,31 @@ elif page == "Music Preference & Recommendation":
     stress = int(round(stress_float))
     st.caption(f"Stress score used for recommendations: **{stress}/100** ({_stress_band(stress)})")
 
-    # ---------- singer + listening-time selection (options come straight from the dataset) ----------
+    # ---------- favourite singers (multi-select, saved in profile) + listening time ----------
     _singer_list = _singer_options(df, len(df)) if isinstance(df, pd.DataFrame) and not df.empty else []
-    _sel_c1, _sel_c2 = st.columns(2)
+    _saved_favs = [x for x in (profile_doc.get("fav_singers") or [])]
+    if st.session_state.get("ms_singers_user") != name:          # first visit / new user: start from the profile
+        st.session_state["ms_singers_user"] = name
+        st.session_state["ms_singers_sel"] = list(_saved_favs)
+    _sel_c1, _sel_c2 = st.columns([1.6, 1])
     with _sel_c1:
-        singer_choice = st.selectbox(
-            "🎤 Choose a singer", [ANY_SINGER] + _singer_list, key="ms_singer_sel",
-            help="Type to search. With a singer selected you get 1 raga-based track + 4 songs by that singer.")
+        singers_choice = st.multiselect(
+            "🎤 Favourite singers", _singer_list + [x for x in _saved_favs if x not in _singer_list],
+            key="ms_singers_sel",
+            help="Type to search and pick several. You get 1 raga track + at least 2 songs from these singers "
+                 "+ the rest chosen from your listening behaviour. Leave empty for the normal mix.")
+        _same = set(singers_choice) == set(_saved_favs)
+        _b1, _b2 = st.columns([1, 2])
+        if _b1.button("💾 Save to profile", key="ms_save_singers", disabled=_same, use_container_width=True):
+            try:
+                db.profiles.update_one({"user": name}, {"$set": {"fav_singers": list(singers_choice)}}, upsert=True)
+                if isinstance(st.session_state.get("profile_doc"), dict):
+                    st.session_state["profile_doc"]["fav_singers"] = list(singers_choice)
+                st.success("Favourite singers saved to your profile ✅")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Could not save favourite singers ({exc})")
+        _b2.caption("✅ Matches your saved profile" if _same else "Unsaved changes — click *Save to profile*.")
     with _sel_c2:
         time_choice = st.selectbox(
             "🕒 When are you listening?", [TIME_AUTO] + TIME_SLOTS, key="ms_time_sel",
@@ -2000,7 +2058,7 @@ elif page == "Music Preference & Recommendation":
     time_slot = _current_time_slot() if time_choice == TIME_AUTO else time_choice
     st.caption(f"{TIME_SLOT_ICON[time_slot]} Music will be tuned for **{time_slot.lower()}** listening"
                f"{' (current time)' if time_choice == TIME_AUTO else ''}."
-               + ("" if singer_choice == ANY_SINGER else f" · 🎤 Singer: **{singer_choice}**"))
+               + (f" · 🎤 Favourites: **{', '.join(singers_choice)}**" if singers_choice else ""))
 
     get_btn = st.button("🎧 Get Recommendations")
 
@@ -2053,10 +2111,10 @@ elif page == "Music Preference & Recommendation":
                 st.warning("No candidate tracks were returned.")
                 st.stop()
 
-            # Singer chosen: make sure that singer's songs are candidates (scored like every other track)
-            if singer_choice != ANY_SINGER:
+            # Favourite singers chosen: make sure their songs are candidates (scored like every other track)
+            if singers_choice:
                 try:
-                    _singer_df = df[_singer_mask(df, singer_choice)]
+                    _singer_df = df[_singers_mask(df, singers_choice)]
                     if len(_singer_df):
                         _extra = rec.build_candidate_pool(
                             _singer_df, mood, hrv, stress,
@@ -2121,10 +2179,10 @@ elif page == "Music Preference & Recommendation":
             except Exception:
                 pass
 
-            _sel_info = {"singer_found": 0, "shortfall": 0}
-            if singer_choice != ANY_SINGER:
-                # Track #1 = raga-based pick (as before) + 4 songs by the selected singer
-                chosen, _sel_info = _select_singer_and_raga(pool, singer_choice, n_singer=SINGER_SONG_COUNT)
+            _sel_info = {"fav_found": 0, "fav_picked": 0, "fav_shortfall": 0}
+            if singers_choice:
+                # 1 raga track + >=2 favourite-singer songs + the rest by behaviour-based scoring
+                chosen, _sel_info = _select_with_favorites(pool, singers_choice, n=TOTAL_RECS)
             else:
                 chosen = _select_recommendations(pool, n=5)
 
@@ -2144,9 +2202,9 @@ elif page == "Music Preference & Recommendation":
             st.session_state["assessment_id"] = assessment_id
             st.session_state["got_recs"] = True
             st.session_state["rec_meta"] = {
-                "singer": None if singer_choice == ANY_SINGER else singer_choice,
+                "singers": list(singers_choice),
                 "slot": time_slot, "auto_time": time_choice == TIME_AUTO,
-                "singer_found": _sel_info.get("singer_found", 0), "shortfall": _sel_info.get("shortfall", 0)}
+                "fav_picked": _sel_info.get("fav_picked", 0), "fav_shortfall": _sel_info.get("fav_shortfall", 0)}
             st.session_state["recs"] = chosen.to_dict("records")
             st.session_state["pool"] = pool
             st.session_state["es_analysis"] = {}
@@ -2195,12 +2253,13 @@ elif page == "Music Preference & Recommendation":
         if _meta.get("slot"):
             _msg = (f"{TIME_SLOT_ICON.get(_meta['slot'], '🕒')} Tuned for **{str(_meta['slot']).lower()}** listening"
                     f"{' (current time)' if _meta.get('auto_time') else ''}")
-            if _meta.get("singer"):
-                _msg += f" · 🎤 Singer: **{_meta['singer']}** (1 raga pick + {SINGER_SONG_COUNT} songs)"
+            if _meta.get("singers"):
+                _msg += (f" · 🎤 Favourites: **{', '.join(_meta['singers'])}** "
+                         f"(1 raga + {MIN_FAV} favourite-singer songs + {TOTAL_RECS - MIN_RAGA - MIN_FAV} picked from your listening behaviour)")
             st.caption(_msg)
-        if _meta.get("singer") and _meta.get("shortfall"):
-            st.info(f"The dataset has only {_meta.get('singer_found', 0)} more song(s) by **{_meta['singer']}**, "
-                    f"so {_meta['shortfall']} similar track(s) were added to complete your list.")
+        if _meta.get("singers") and _meta.get("fav_shortfall"):
+            st.info(f"The dataset has only {_meta.get('fav_picked', 0)} more song(s) from your favourite singers, "
+                    f"so {_meta['fav_shortfall']} slot(s) were filled from your listening behaviour instead.")
         _fb = st.session_state.get("fb_learn_info")
         if _fb and (_fb.get("n_ratings") or _fb.get("n_global")):
             st.caption(f"🧠 These picks were adjusted using your {_fb.get('n_ratings', 0)} earlier rating(s)"
@@ -2235,10 +2294,10 @@ elif page == "Music Preference & Recommendation":
             _role = s.get("rec_role")
             if _role == "raga":
                 chips += '<span class="ms-chip">🪔 Raga pick</span>'
-            elif _role == "singer":
-                chips += f'<span class="ms-chip">🎤 {_html.escape(str((st.session_state.get("rec_meta") or {}).get("singer", "")))}</span>'
-            elif _role == "filler":
-                chips += '<span class="ms-chip">✨ Similar pick</span>'
+            elif _role == "fav":
+                chips += '<span class="ms-chip">⭐ Favourite singer</span>'
+            elif _role == "behavior":
+                chips += '<span class="ms-chip">🧠 Based on your taste</span>'
             _slot_ = (st.session_state.get("rec_meta") or {}).get("slot")
             if _slot_:
                 chips += f'<span class="ms-chip">{TIME_SLOT_ICON.get(_slot_, "🕒")} {_html.escape(str(_slot_))}</span>'
